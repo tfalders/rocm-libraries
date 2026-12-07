@@ -45,20 +45,21 @@ rocblas_status rocsolver_syevj_heevj_batched_impl(rocblas_handle handle,
                                                   S* W,
                                                   const rocblas_stride strideW,
                                                   rocblas_int* info,
-                                                  const rocblas_int batch_count)
+                                                  const rocblas_int batch_count_arg)
 try
 {
     const char* name = (!rocblas_is_complex<T> ? "syevj_batched" : "heevj_batched");
     ROCSOLVER_ENTER_TOP(name, "--esort", esort, "--evect", evect, "--uplo", uplo, "-n", n, "--lda",
                         lda, "--abstol", abstol, "--max_sweeps", max_sweeps, "--strideW", strideW,
-                        "--batch_count", batch_count);
+                        "--batch_count", batch_count_arg);
 
     if(!handle)
         return rocblas_status_invalid_handle;
 
     // argument checking
-    rocblas_status st = rocsolver_syevj_heevj_argCheck(
-        handle, esort, evect, uplo, n, A, lda, residual, max_sweeps, n_sweeps, W, info, batch_count);
+    rocblas_status st
+        = rocsolver_syevj_heevj_argCheck(handle, esort, evect, uplo, n, A, lda, residual,
+                                         max_sweeps, n_sweeps, W, info, batch_count_arg);
     if(st != rocblas_status_continue)
         return st;
 
@@ -68,38 +69,45 @@ try
     // batched execution
     rocblas_stride strideA = 0;
 
-    // memory workspace sizes:
-    // size of temporary workspace
-    size_t size_Acpy, size_J, size_norms, size_top, size_bottom, size_completed;
+    // split batch
+    rocblas_int const nsweep = ceildiv(batch_count_arg, MAX_BATCH_COUNT);
+    rocblas_int const batch_count_split = (nsweep == 0) ? 0 : ceildiv(batch_count_arg, nsweep);
 
-    rocsolver_syevj_heevj_getMemorySize<true, T, S>(evect, uplo, n, batch_count, &size_Acpy,
-                                                    &size_J, &size_norms, &size_top, &size_bottom,
-                                                    &size_completed);
+    // memory workspace sizes:
+    rocsolver_workspace_helper work_helper;
+    rocsolver_syevj_heevj_getMemorySize<true, false, T>(
+        handle, esort, evect, uplo, n, A, shiftA, lda, strideA, abstol, residual, max_sweeps,
+        n_sweeps, W, strideW, info, batch_count_split, &work_helper);
 
     if(rocblas_is_device_memory_size_query(handle))
-        return rocblas_set_optimal_device_memory_size(handle, size_Acpy, size_J, size_norms,
-                                                      size_top, size_bottom, size_completed);
+        return rocblas_set_optimal_device_memory_size(handle, work_helper.get_total_size<T>());
 
     // memory workspace allocation
-    void *Acpy, *J, *norms, *top, *bottom, *completed;
-    rocblas_device_malloc mem(handle, size_Acpy, size_J, size_norms, size_top, size_bottom,
-                              size_completed);
+    rocblas_device_malloc mem(handle, work_helper.get_total_size<T>());
 
     if(!mem)
         return rocblas_status_memory_error;
 
-    Acpy = mem[0];
-    J = mem[1];
-    norms = mem[2];
-    top = mem[3];
-    bottom = mem[4];
-    completed = mem[5];
+    ROCBLAS_CHECK(work_helper.assign_buffer<T>(handle, mem[0]));
 
-    // execution
-    return rocsolver_syevj_heevj_template<true, false, T>(
-        handle, esort, evect, uplo, n, A, shiftA, lda, strideA, abstol, residual, max_sweeps,
-        n_sweeps, W, strideW, info, batch_count, (T*)Acpy, (T*)J, (S*)norms, (rocblas_int*)top,
-        (rocblas_int*)bottom, (rocblas_int*)completed);
+    for(rocblas_int isweep = 0; isweep < nsweep; isweep++)
+    {
+        rocblas_int const bid = isweep * batch_count_split;
+        rocblas_int const batch_count = std::min(batch_count_arg - bid, batch_count_split);
+
+        auto const A_sweep = (A == nullptr) ? nullptr : A + bid;
+        auto const residual_sweep = (residual == nullptr) ? nullptr : residual + bid;
+        auto const n_sweeps_sweep = (n_sweeps == nullptr) ? nullptr : n_sweeps + bid;
+        auto const W_sweep = (W == nullptr) ? nullptr : W + bid * strideW;
+        auto const info_sweep = (info == nullptr) ? nullptr : info + bid;
+
+        // execution
+        ROCBLAS_CHECK(rocsolver_syevj_heevj_template<true, false, T>(
+            handle, esort, evect, uplo, n, A_sweep, shiftA, lda, strideA, abstol, residual_sweep,
+            max_sweeps, n_sweeps_sweep, W_sweep, strideW, info_sweep, batch_count, &work_helper));
+    }
+
+    return rocblas_status_success;
 }
 catch(...)
 {

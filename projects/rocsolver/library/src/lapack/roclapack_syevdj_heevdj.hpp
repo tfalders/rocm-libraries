@@ -1,5 +1,5 @@
 /************************************************************************
- * Copyright (C) 2023-2025 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (C) 2023-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -33,98 +33,105 @@
 #include "rocblas.hpp"
 #include "roclapack_sytrd_hetrd.hpp"
 #include "rocsolver/rocsolver.h"
+#include "rocsolver_workspace_helper.hpp"
 
 ROCSOLVER_BEGIN_NAMESPACE
 
 /** Helper to calculate workspace sizes **/
-template <bool BATCHED, typename T, typename S>
-void rocsolver_syevdj_heevdj_getMemorySize(const rocblas_evect evect,
+template <bool BATCHED, bool STRIDED, typename T, typename S, typename W>
+void rocsolver_syevdj_heevdj_getMemorySize(rocblas_handle handle,
+                                           const rocblas_evect evect,
                                            const rocblas_fill uplo,
                                            const rocblas_int n,
+                                           W A,
+                                           const rocblas_int shiftA,
+                                           const rocblas_int lda,
+                                           const rocblas_stride strideA,
+                                           S* D,
+                                           const rocblas_stride strideD,
+                                           rocblas_int* info,
                                            const rocblas_int batch_count,
-                                           size_t* size_scalars,
-                                           size_t* size_workE,
-                                           size_t* size_workTau,
-                                           size_t* size_workVec,
-                                           size_t* size_workSplits,
-                                           size_t* size_work1,
-                                           size_t* size_work2,
-                                           size_t* size_work3,
-                                           size_t* size_work4,
-                                           size_t* size_workArr)
+                                           rocsolver_workspace_helper* work_helper)
 {
-    // if quick return, set workspace to zero
+    // quick return
     if(n <= 1 || batch_count == 0)
-    {
-        *size_scalars = 0;
-        *size_work1 = 0;
-        *size_work2 = 0;
-        *size_work3 = 0;
-        *size_work4 = 0;
-        *size_workSplits = 0;
-        *size_workE = 0;
-        *size_workTau = 0;
-        *size_workVec = 0;
-        *size_workArr = 0;
         return;
-    }
 
     // if size too small or no vectors required
     if(evect != rocblas_evect_original || n < SYEVDJ_MIN_DC_SIZE)
     {
-        // space to store the residual
-        *size_workE = sizeof(S) * batch_count;
+        work_helper->set_nested_capacity(1);
 
-        // space to store the number of sweeps
-        *size_workSplits = sizeof(rocblas_int) * batch_count;
+        // requirements for jacobi (residual and n_sweeps are not known yet)
+        rocsolver_workspace_helper* syevj_work = work_helper->add_nested("syevj");
+        rocsolver_syevj_heevj_getMemorySize<BATCHED, STRIDED, T>(
+            handle, rocblas_esort_ascending, evect, uplo, n, A, shiftA, lda, strideA, (S)0,
+            (S*)nullptr, 20, (rocblas_int*)nullptr, D, strideD, info, batch_count, syevj_work);
 
-        // requirements for jacobi
-        rocsolver_syevj_heevj_getMemorySize<BATCHED, T, S>(evect, uplo, n, batch_count,
-                                                           size_workVec, size_workTau, size_work1,
-                                                           size_work2, size_work3, size_work4);
-
-        *size_scalars = 0;
-        *size_workArr = 0;
+        // space to store the residual and the number of sweeps (written by jacobi)
+        work_helper->assign_sizes({{"residual", sizeof(S) * batch_count},
+                                   {"n_sweeps", sizeof(rocblas_int) * batch_count}});
 
         return;
     }
 
-    size_t unused;
-    size_t w11 = 0, w12 = 0, w13 = 0;
-    size_t w21 = 0, w22 = 0, w23 = 0;
-    size_t w31 = 0, w32 = 0, w33 = 0;
+    // the callees below used to share one array of pointers of this size
+    size_t const size_workArr_min = BATCHED ? 2 * sizeof(T*) * batch_count : 0;
 
-    // space for the superdiagonal of tridiag form
-    *size_workE = sizeof(S) * n * batch_count;
-
-    // space for the householder scalars
-    *size_workTau = sizeof(T) * n * batch_count;
-
-    // temp space for eigenvectors
-    *size_workVec = sizeof(T) * n * n * batch_count;
+    work_helper->set_nested_capacity(3);
 
     // requirements for tridiagonalization (sytrd/hetrd)
-    rocsolver_sytrd_hetrd_getMemorySize<BATCHED, T>(n, batch_count, size_scalars, &w11, &w21, &w31,
-                                                    &unused, false);
+    // bridge to the unconverted SYTRD/HETRD; replace with a direct call once it is converted
+    rocsolver_workspace_helper* sytrd_work = work_helper->add_nested("sytrd");
+    {
+        size_t size_scalars, size_work_Acpy, size_norms, size_tmptau_W, size_workArr;
+        rocsolver_sytrd_hetrd_getMemorySize<BATCHED, T>(n, batch_count, &size_scalars,
+                                                        &size_work_Acpy, &size_norms,
+                                                        &size_tmptau_W, &size_workArr, false);
+        sytrd_work->add_scalars<T>();
+        sytrd_work->assign_sizes({{"work_Acpy", size_work_Acpy},
+                                  {"norms", size_norms},
+                                  {"tmptau_W", size_tmptau_W},
+                                  {"workArr", std::max(size_workArr, size_workArr_min)}});
+    }
 
     // extra requirements for computing eigenvalues and vectors (stedcj)
-    rocsolver_stedcj_getMemorySize<BATCHED, T, S>(rocblas_evect_tridiagonal, n, batch_count, &w12,
-                                                  &w22, &w32, size_work4, size_workSplits, &unused);
+    // bridge to the unconverted STEDCJ; replace with a direct call once it is converted
+    rocsolver_workspace_helper* stedcj_work = work_helper->add_nested("stedcj");
+    {
+        size_t size_work_stack, size_tempvect, size_tempgemm, size_tmpz, size_splits_map,
+            size_workArr;
+        rocsolver_stedcj_getMemorySize<BATCHED, T, S>(
+            rocblas_evect_tridiagonal, n, batch_count, &size_work_stack, &size_tempvect,
+            &size_tempgemm, &size_tmpz, &size_splits_map, &size_workArr);
+        stedcj_work->assign_sizes({{"work_stack", size_work_stack},
+                                   {"tempvect", size_tempvect},
+                                   {"tempgemm", size_tempgemm},
+                                   {"tmpz", size_tmpz},
+                                   {"splits_map", size_splits_map},
+                                   {"workArr", std::max(size_workArr, size_workArr_min)}});
+    }
 
     // extra requirements for ormtr/unmtr
-    rocsolver_ormtr_unmtr_getMemorySize<BATCHED, T>(rocblas_side_left, uplo, n, n, batch_count,
-                                                    &unused, &w13, &w23, &w33, &unused);
+    // bridge to the unconverted ORMTR/UNMTR; replace with a direct call once it is converted
+    rocsolver_workspace_helper* ormtr_work = work_helper->add_nested("ormtr");
+    {
+        size_t size_scalars, size_AbyxORwork, size_diagORtmptr, size_trfact, size_workArr;
+        rocsolver_ormtr_unmtr_getMemorySize<BATCHED, T>(
+            rocblas_side_left, uplo, n, n, batch_count, &size_scalars, &size_AbyxORwork,
+            &size_diagORtmptr, &size_trfact, &size_workArr);
+        ormtr_work->add_scalars<T>();
+        ormtr_work->assign_sizes({{"AbyxORwork", size_AbyxORwork},
+                                  {"diagORtmptr", size_diagORtmptr},
+                                  {"trfact", size_trfact},
+                                  {"workArr", std::max(size_workArr, size_workArr_min)}});
+    }
 
-    // get max values
-    *size_work1 = std::max({w11, w12, w13});
-    *size_work2 = std::max({w21, w22, w23});
-    *size_work3 = std::max({w31, w32, w33});
-
-    // size of array of pointers to workspace
-    if(BATCHED)
-        *size_workArr = 2 * sizeof(T*) * batch_count;
-    else
-        *size_workArr = 0;
+    // superdiagonal of tridiag form, householder scalars and temp space for eigenvectors;
+    // all of them are carried across the nested calls
+    work_helper->assign_sizes({{"E", sizeof(S) * n * batch_count},
+                               {"tau", sizeof(T) * n * batch_count},
+                               {"vec", sizeof(T) * n * n * batch_count}});
 }
 
 /** Argument checking **/
@@ -174,16 +181,7 @@ rocblas_status rocsolver_syevdj_heevdj_template(rocblas_handle handle,
                                                 const rocblas_stride strideD,
                                                 rocblas_int* info,
                                                 const rocblas_int batch_count,
-                                                T* scalars,
-                                                S* workE,
-                                                T* workTau,
-                                                T* workVec,
-                                                rocblas_int* workSplits,
-                                                void* work1,
-                                                void* work2,
-                                                void* work3,
-                                                void* work4,
-                                                void* workArr)
+                                                rocsolver_workspace_helper* work_helper)
 {
     ROCSOLVER_ENTER("syevdj_heevdj", "evect:", evect, "uplo:", uplo, "n:", n, "shiftA:", shiftA,
                     "lda:", lda, "bc:", batch_count);
@@ -220,37 +218,56 @@ rocblas_status rocsolver_syevdj_heevdj_template(rocblas_handle handle,
     {
         // **** do not use D&C approach ****
 
+        // prepare workspace
+        S* residual = work_helper->at<S>("residual");
+        rocblas_int* n_sweeps = work_helper->at<rocblas_int>("n_sweeps");
+        rocsolver_workspace_helper* syevj_work = work_helper->get_nested("syevj");
+
         rocsolver_syevj_heevj_template<BATCHED, STRIDED, T>(
-            handle, rocblas_esort_ascending, evect, uplo, n, A, shiftA, lda, strideA, (S)0, workE,
-            20, workSplits, D, strideD, info, batch_count, workVec, workTau, (S*)work1,
-            (rocblas_int*)work2, (rocblas_int*)work3, (rocblas_int*)work4);
+            handle, rocblas_esort_ascending, evect, uplo, n, A, shiftA, lda, strideA, (S)0,
+            residual, 20, n_sweeps, D, strideD, info, batch_count, syevj_work);
     }
     else
     {
         // **** Use D&C approach ****
 
+        // prepare workspace
+        S* workE = work_helper->at<S>("E");
+        T* workTau = work_helper->at<T>("tau");
+        T* workVec = work_helper->at<T>("vec");
+        rocsolver_workspace_helper* sytrd_work = work_helper->get_nested("sytrd");
+        rocsolver_workspace_helper* stedcj_work = work_helper->get_nested("stedcj");
+        rocsolver_workspace_helper* ormtr_work = work_helper->get_nested("ormtr");
+
         // reduce A to tridiagonal form
         // (Note: a tridiag form is necessary to apply D&C. To solve the subblocks with Jacobi will
         // require copy D and E into a full tridiag matrix however, given all the zeros above the super diagonal,
         // it is expected that the algorithm converges in fewer sweeps)
-        rocsolver_sytrd_hetrd_template<BATCHED>(handle, uplo, n, A, shiftA, lda, strideA, D,
-                                                strideD, workE, n, workTau, n, batch_count, scalars,
-                                                (T*)work1, (T*)work2, (T*)work3, (T**)workArr, false);
+        // (bridge to the unconverted SYTRD/HETRD)
+        rocsolver_sytrd_hetrd_template<BATCHED>(
+            handle, uplo, n, A, shiftA, lda, strideA, D, strideD, workE, n, workTau, n, batch_count,
+            sytrd_work->get_scalars<T>(), sytrd_work->at<T>("work_Acpy"), sytrd_work->at<T>("norms"),
+            sytrd_work->at<T>("tmptau_W"), sytrd_work->at<T*>("workArr"), false);
 
         constexpr bool ISBATCHED = BATCHED || STRIDED;
         const rocblas_int ldv = n;
         const rocblas_stride strideV = n * n;
 
         // solve with Jacobi solver
+        // (bridge to the unconverted STEDCJ)
         rocsolver_stedcj_template<false, ISBATCHED, T>(
             handle, rocblas_evect_tridiagonal, n, D, strideD, workE, n, workVec, 0, ldv, strideV,
-            info, batch_count, work1, (S*)work2, (S*)work3, (S*)work4, workSplits, (S**)workArr);
+            info, batch_count, stedcj_work->at<void>("work_stack"), stedcj_work->at<S>("tempvect"),
+            stedcj_work->at<S>("tempgemm"), stedcj_work->at<S>("tmpz"),
+            stedcj_work->at<rocblas_int>("splits_map"), stedcj_work->at<S*>("workArr"));
 
         // update vectors
+        // (bridge to the unconverted ORMTR/UNMTR)
         rocsolver_ormtr_unmtr_template<BATCHED, STRIDED>(
             handle, rocblas_side_left, uplo, rocblas_operation_none, n, n, A, shiftA, lda, strideA,
-            workTau, n, workVec, 0, ldv, strideV, batch_count, scalars, (T*)work1, (T*)work2,
-            (T*)work3, (T**)workArr);
+            workTau, n, workVec, 0, ldv, strideV, batch_count, ormtr_work->get_scalars<T>(),
+            ormtr_work->at<T>("AbyxORwork"), ormtr_work->at<T>("diagORtmptr"),
+            ormtr_work->at<T>("trfact"), ormtr_work->at<T*>("workArr"));
 
         // copy vectors into A
         const rocblas_int copyblocks = (n - 1) / BS2 + 1;

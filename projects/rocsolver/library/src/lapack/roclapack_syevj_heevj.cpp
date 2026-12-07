@@ -68,37 +68,26 @@ try
     rocblas_int batch_count = 1;
 
     // memory workspace sizes:
-    // size of temporary workspace
-    size_t size_Acpy, size_J, size_norms, size_top, size_bottom, size_completed;
-
-    rocsolver_syevj_heevj_getMemorySize<false, T, S>(evect, uplo, n, batch_count, &size_Acpy,
-                                                     &size_J, &size_norms, &size_top, &size_bottom,
-                                                     &size_completed);
+    rocsolver_workspace_helper work_helper;
+    rocsolver_syevj_heevj_getMemorySize<false, false, T>(
+        handle, esort, evect, uplo, n, A, shiftA, lda, strideA, abstol, residual, max_sweeps,
+        n_sweeps, W, strideW, info, batch_count, &work_helper);
 
     if(rocblas_is_device_memory_size_query(handle))
-        return rocblas_set_optimal_device_memory_size(handle, size_Acpy, size_J, size_norms,
-                                                      size_top, size_bottom, size_completed);
+        return rocblas_set_optimal_device_memory_size(handle, work_helper.get_total_size<T>());
 
     // memory workspace allocation
-    void *Acpy, *J, *norms, *top, *bottom, *completed;
-    rocblas_device_malloc mem(handle, size_Acpy, size_J, size_norms, size_top, size_bottom,
-                              size_completed);
+    rocblas_device_malloc mem(handle, work_helper.get_total_size<T>());
 
     if(!mem)
         return rocblas_status_memory_error;
 
-    Acpy = mem[0];
-    J = mem[1];
-    norms = mem[2];
-    top = mem[3];
-    bottom = mem[4];
-    completed = mem[5];
+    ROCBLAS_CHECK(work_helper.assign_buffer<T>(handle, mem[0]));
 
     // execution
     return rocsolver_syevj_heevj_template<false, false, T>(
         handle, esort, evect, uplo, n, A, shiftA, lda, strideA, abstol, residual, max_sweeps,
-        n_sweeps, W, strideW, info, batch_count, (T*)Acpy, (T*)J, (S*)norms, (rocblas_int*)top,
-        (rocblas_int*)bottom, (rocblas_int*)completed);
+        n_sweeps, W, strideW, info, batch_count, &work_helper);
 }
 catch(...)
 {

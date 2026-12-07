@@ -68,59 +68,26 @@ try
     rocblas_int batch_count = 1;
 
     // memory workspace sizes:
-    // size for constants in rocblas calls
-    size_t size_scalars;
-    // size of reusable workspaces
-    bool optim_mem;
-    size_t size_work1, size_work2, size_work3, size_work4;
-    // extra requirements for calling SYEVDJ/HEEVDJ
-    size_t size_workE;
-    size_t size_workTau;
-    size_t size_workVec;
-    size_t size_workSplits;
-    size_t size_workArr;
-    // size of temporary info array
-    size_t size_iinfo;
-
-    rocsolver_sygvdj_hegvdj_getMemorySize<false, false, T, S>(
-        itype, evect, uplo, n, batch_count, &size_scalars, &size_work1, &size_work2, &size_work3,
-        &size_work4, &size_workE, &size_workTau, &size_workVec, &size_workSplits, &size_iinfo,
-        &size_workArr, &optim_mem);
+    rocsolver_workspace_helper work_helper;
+    rocsolver_sygvdj_hegvdj_getMemorySize<false, false, T>(handle, itype, evect, uplo, n, A, shiftA,
+                                                           lda, strideA, B, shiftB, ldb, strideB, D,
+                                                           strideD, info, batch_count, &work_helper);
 
     if(rocblas_is_device_memory_size_query(handle))
-        return rocblas_set_optimal_device_memory_size(
-            handle, size_scalars, size_work1, size_work2, size_work3, size_work4, size_workE,
-            size_workTau, size_workVec, size_workSplits, size_iinfo, size_workArr);
+        return rocblas_set_optimal_device_memory_size(handle, work_helper.get_total_size<T>());
 
     // memory workspace allocation
-    void *scalars, *work1, *work2, *work3, *work4, *workE, *workTau, *workVec, *workSplits,
-        *workArr, *iinfo;
-    rocblas_device_malloc mem(handle, size_scalars, size_work1, size_work2, size_work3, size_work4,
-                              size_workE, size_workTau, size_workVec, size_workSplits, size_iinfo,
-                              size_workArr);
+    rocblas_device_malloc mem(handle, work_helper.get_total_size<T>());
 
     if(!mem)
         return rocblas_status_memory_error;
 
-    scalars = mem[0];
-    work1 = mem[1];
-    work2 = mem[2];
-    work3 = mem[3];
-    work4 = mem[4];
-    workE = mem[5];
-    workTau = mem[6];
-    workVec = mem[7];
-    workSplits = mem[8];
-    iinfo = mem[9];
-    workArr = mem[10];
-    if(size_scalars > 0)
-        init_scalars(handle, (T*)scalars);
+    ROCBLAS_CHECK(work_helper.assign_buffer<T>(handle, mem[0]));
 
     // execution
     return rocsolver_sygvdj_hegvdj_template<false, false, T>(
         handle, itype, evect, uplo, n, A, shiftA, lda, strideA, B, shiftB, ldb, strideB, D, strideD,
-        info, batch_count, (T*)scalars, work1, work2, work3, work4, (S*)workE, (T*)workTau,
-        (T*)workVec, (rocblas_int*)workSplits, (rocblas_int*)iinfo, workArr, optim_mem);
+        info, batch_count, &work_helper);
 }
 catch(...)
 {

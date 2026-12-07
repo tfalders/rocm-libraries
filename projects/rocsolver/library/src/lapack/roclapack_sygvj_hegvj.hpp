@@ -4,7 +4,7 @@
  *     Univ. of Tennessee, Univ. of California Berkeley,
  *     Univ. of Colorado Denver and NAG Ltd..
  *     December 2016
- * Copyright (C) 2021-2025 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (C) 2021-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -38,65 +38,83 @@
 #include "roclapack_syevj_heevj.hpp"
 #include "roclapack_sygst_hegst.hpp"
 #include "rocsolver/rocsolver.h"
+#include "rocsolver_workspace_helper.hpp"
 
 ROCSOLVER_BEGIN_NAMESPACE
 
-template <bool BATCHED, bool STRIDED, typename T, typename S>
-void rocsolver_sygvj_hegvj_getMemorySize(const rocblas_eform itype,
+template <bool BATCHED, bool STRIDED, typename T, typename S, typename U>
+void rocsolver_sygvj_hegvj_getMemorySize(rocblas_handle handle,
+                                         const rocblas_eform itype,
                                          const rocblas_evect evect,
                                          const rocblas_fill uplo,
                                          const rocblas_int n,
+                                         U A,
+                                         const rocblas_stride shiftA,
+                                         const rocblas_int lda,
+                                         const rocblas_stride strideA,
+                                         U B,
+                                         const rocblas_stride shiftB,
+                                         const rocblas_int ldb,
+                                         const rocblas_stride strideB,
+                                         const S abstol,
+                                         S* residual,
+                                         const rocblas_int max_sweeps,
+                                         rocblas_int* n_sweeps,
+                                         S* W,
+                                         const rocblas_stride strideW,
+                                         rocblas_int* info,
                                          const rocblas_int batch_count,
-                                         size_t* size_scalars,
-                                         size_t* size_work1,
-                                         size_t* size_work2,
-                                         size_t* size_work3,
-                                         size_t* size_work4,
-                                         size_t* size_work5,
-                                         size_t* size_work6,
-                                         size_t* size_iinfo,
-                                         bool* optim_mem)
+                                         rocsolver_workspace_helper* work_helper)
 {
-    // if quick return no need of workspace
+    // quick return
     if(n == 0 || batch_count == 0)
-    {
-        *size_scalars = 0;
-        *size_work1 = 0;
-        *size_work2 = 0;
-        *size_work3 = 0;
-        *size_work4 = 0;
-        *size_work5 = 0;
-        *size_work6 = 0;
-        *size_iinfo = 0;
-        *optim_mem = true;
         return;
+
+    work_helper->set_nested_capacity(3);
+
+    // bridge to the unconverted POTRF; replace with a direct call once it is converted
+    rocsolver_workspace_helper* potrf_work = work_helper->add_nested("potrf");
+    bool opt_potrf;
+    {
+        size_t size_scalars, size_work1, size_work2, size_work3, size_work4, size_pivots, size_iinfo;
+        rocsolver_potrf_getMemorySize<BATCHED, STRIDED, T>(
+            n, uplo, batch_count, &size_scalars, &size_work1, &size_work2, &size_work3, &size_work4,
+            &size_pivots, &size_iinfo, &opt_potrf);
+        potrf_work->add_scalars<T>();
+        potrf_work->assign_sizes({{"work1", size_work1},
+                                  {"work2", size_work2},
+                                  {"work3", size_work3},
+                                  {"work4", size_work4},
+                                  {"pivots", size_pivots},
+                                  {"iinfo", size_iinfo}});
     }
 
-    bool opt1, opt2, opt3 = true;
-    size_t unused, temp1, temp2, temp3, temp4, temp5;
+    // bridge to the unconverted SYGST/HEGST; replace with a direct call once it is converted
+    rocsolver_workspace_helper* sygst_work = work_helper->add_nested("sygst");
+    bool opt_sygst;
+    {
+        size_t size_scalars, size_work_x_temp, size_workArr_temp_arr, size_store_wcs_invA,
+            size_invA_arr;
+        rocsolver_sygst_hegst_getMemorySize<BATCHED, STRIDED, T>(
+            uplo, itype, n, batch_count, &size_scalars, &size_work_x_temp, &size_workArr_temp_arr,
+            &size_store_wcs_invA, &size_invA_arr, &opt_sygst);
+        sygst_work->add_scalars<T>();
+        sygst_work->assign_sizes({{"work_x_temp", size_work_x_temp},
+                                  {"workArr_temp_arr", size_workArr_temp_arr},
+                                  {"store_wcs_invA", size_store_wcs_invA},
+                                  {"invA_arr", size_invA_arr}});
+    }
 
-    // requirements for calling POTRF
-    rocsolver_potrf_getMemorySize<BATCHED, STRIDED, T>(n, uplo, batch_count, size_scalars,
-                                                       size_work1, size_work2, size_work3,
-                                                       size_work4, size_work5, size_iinfo, &opt1);
-    *size_iinfo = std::max(*size_iinfo, sizeof(rocblas_int) * batch_count);
+    // requirements for calling SYEVJ/HEEVJ (iinfo is not known yet)
+    rocsolver_workspace_helper* syevj_work = work_helper->add_nested("syevj");
+    rocsolver_syevj_heevj_getMemorySize<BATCHED, STRIDED, T>(
+        handle, rocblas_esort_ascending, evect, uplo, n, A, shiftA, lda, strideA, abstol, residual,
+        max_sweeps, n_sweeps, W, strideW, (rocblas_int*)nullptr, batch_count, syevj_work);
 
-    // requirements for calling SYGST/HEGST
-    rocsolver_sygst_hegst_getMemorySize<BATCHED, STRIDED, T>(uplo, itype, n, batch_count, &unused,
-                                                             &temp1, &temp2, &temp3, &temp4, &opt2);
-    *size_work1 = std::max(*size_work1, temp1);
-    *size_work2 = std::max(*size_work2, temp2);
-    *size_work3 = std::max(*size_work3, temp3);
-    *size_work4 = std::max(*size_work4, temp4);
-
-    // requirements for calling SYEVJ/HEEVJ
-    rocsolver_syevj_heevj_getMemorySize<BATCHED, T, S>(evect, uplo, n, batch_count, &temp1, &temp2,
-                                                       &temp3, &temp4, &temp5, size_work6);
-    *size_work1 = std::max(*size_work1, temp1);
-    *size_work2 = std::max(*size_work2, temp2);
-    *size_work3 = std::max(*size_work3, temp3);
-    *size_work4 = std::max(*size_work4, temp4);
-    *size_work5 = std::max(*size_work5, temp5);
+    // workspace for the back-transformation (used after all nested calls)
+    size_t size_work1 = 0, size_work2 = 0, size_work3 = 0, size_work4 = 0;
+    size_t size_workArr = 0;
+    bool opt_trsm = true;
 
     if(evect == rocblas_evect_original)
     {
@@ -107,24 +125,32 @@ void rocsolver_sygvj_hegvj_getMemorySize(const rocblas_eform itype,
                 = (uplo == rocblas_fill_upper ? rocblas_operation_none
                                               : rocblas_operation_conjugate_transpose);
             rocsolver_trsm_mem<BATCHED, STRIDED, T>(rocblas_side_left, trans, n, n, batch_count,
-                                                    &temp1, &temp2, &temp3, &temp4, &opt3);
-            *size_work1 = std::max(*size_work1, temp1);
-            *size_work2 = std::max(*size_work2, temp2);
-            *size_work3 = std::max(*size_work3, temp3);
-            *size_work4 = std::max(*size_work4, temp4);
+                                                    &size_work1, &size_work2, &size_work3,
+                                                    &size_work4, &opt_trsm);
         }
         else
         {
-            // size of array of pointers to workspace
+            // size of array of pointers to workspace (TRMM)
             if(BATCHED)
-                temp1 = sizeof(T*) * batch_count;
-            else
-                temp1 = 0;
-            *size_work5 = std::max(*size_work5, temp1);
+                size_workArr = sizeof(T*) * batch_count;
         }
     }
 
-    *optim_mem = opt1 && opt2 && opt3;
+    // POTRF, SYGST/HEGST and TRSM used to share the same work arrays; keep ANDing their flags so
+    // that the TRSM algorithm selection does not change
+    bool const optim_mem = opt_potrf && opt_sygst && opt_trsm;
+    potrf_work->set_trsm_optim_mem(optim_mem);
+    sygst_work->set_trsm_optim_mem(optim_mem);
+    work_helper->set_trsm_optim_mem(optim_mem);
+
+    // iinfo receives the info of the eigensolver and must survive until sygv_update_info;
+    // work1..4 and workArr are only used after all nested calls
+    work_helper->assign_sizes({{"iinfo", sizeof(rocblas_int) * batch_count}},
+                              {{"work1", size_work1},
+                               {"work2", size_work2},
+                               {"work3", size_work3},
+                               {"work4", size_work4},
+                               {"workArr", size_workArr}});
 }
 
 template <typename T, typename S>
@@ -192,15 +218,7 @@ rocblas_status rocsolver_sygvj_hegvj_template(rocblas_handle handle,
                                               const rocblas_stride strideW,
                                               rocblas_int* info,
                                               const rocblas_int batch_count,
-                                              T* scalars,
-                                              void* work1,
-                                              void* work2,
-                                              void* work3,
-                                              void* work4,
-                                              void* work5,
-                                              void* work6,
-                                              rocblas_int* iinfo,
-                                              bool optim_mem)
+                                              rocsolver_workspace_helper* work_helper)
 {
     ROCSOLVER_ENTER("sygvj_hegvj", "itype:", itype, "evect:", evect, "uplo:", uplo, "n:", n,
                     "shiftA:", shiftA, "lda:", lda, "shiftB:", shiftB, "ldb:", ldb,
@@ -229,6 +247,18 @@ rocblas_status rocsolver_sygvj_hegvj_template(rocblas_handle handle,
         return rocblas_status_success;
     }
 
+    // prepare workspace
+    bool const optim_mem = work_helper->get_trsm_optim_mem();
+    rocblas_int* iinfo = work_helper->at<rocblas_int>("iinfo");
+    void* work1 = work_helper->at<void>("work1");
+    void* work2 = work_helper->at<void>("work2");
+    void* work3 = work_helper->at<void>("work3");
+    void* work4 = work_helper->at<void>("work4");
+    T** workArr = work_helper->at<T*>("workArr");
+    rocsolver_workspace_helper* potrf_work = work_helper->get_nested("potrf");
+    rocsolver_workspace_helper* sygst_work = work_helper->get_nested("sygst");
+    rocsolver_workspace_helper* syevj_work = work_helper->get_nested("syevj");
+
     // everything must be executed with scalars on the host
     rocblas_pointer_mode_saver saver(handle, rocblas_pointer_mode_host);
 
@@ -236,9 +266,12 @@ rocblas_status rocsolver_sygvj_hegvj_template(rocblas_handle handle,
     T one = 1;
 
     // perform Cholesky factorization of B
+    // (bridge to the unconverted POTRF)
     rocsolver_potrf_template<BATCHED, STRIDED, T, rocblas_int, rocblas_int, S>(
-        handle, uplo, n, B, shiftB, ldb, strideB, info, batch_count, scalars, work1, work2, work3,
-        work4, (T*)work5, iinfo, optim_mem);
+        handle, uplo, n, B, shiftB, ldb, strideB, info, batch_count, potrf_work->get_scalars<T>(),
+        potrf_work->at<void>("work1"), potrf_work->at<void>("work2"), potrf_work->at<void>("work3"),
+        potrf_work->at<void>("work4"), potrf_work->at<T>("pivots"),
+        potrf_work->at<rocblas_int>("iinfo"), potrf_work->get_trsm_optim_mem());
 
     /** (TODO: Strictly speaking, computations should stop here is B is not positive definite.
         A should not be modified in this case as no eigenvalues or eigenvectors can be computed.
@@ -246,14 +279,16 @@ rocblas_status rocsolver_sygvj_hegvj_template(rocblas_handle handle,
         positive-definite case) **/
 
     // reduce to standard eigenvalue problem and solve
+    // (bridge to the unconverted SYGST/HEGST)
     rocsolver_sygst_hegst_template<BATCHED, STRIDED, T, S>(
         handle, itype, uplo, n, A, shiftA, lda, strideA, B, shiftB, ldb, strideB, batch_count,
-        scalars, work1, work2, work3, work4, optim_mem);
+        sygst_work->get_scalars<T>(), sygst_work->at<void>("work_x_temp"),
+        sygst_work->at<void>("workArr_temp_arr"), sygst_work->at<void>("store_wcs_invA"),
+        sygst_work->at<void>("invA_arr"), sygst_work->get_trsm_optim_mem());
 
     rocsolver_syevj_heevj_template<BATCHED, STRIDED, T>(
         handle, rocblas_esort_ascending, evect, uplo, n, A, shiftA, lda, strideA, abstol, residual,
-        max_sweeps, n_sweeps, W, strideW, iinfo, batch_count, (T*)work1, (T*)work2, (S*)work3,
-        (rocblas_int*)work4, (rocblas_int*)work5, (rocblas_int*)work6);
+        max_sweeps, n_sweeps, W, strideW, iinfo, batch_count, syevj_work);
 
     // combine info from POTRF with info from SYEV/HEEV
     ROCSOLVER_LAUNCH_KERNEL(sygv_update_info, gridReset, threadsReset, 0, stream, info, iinfo, n,
@@ -288,7 +323,7 @@ rocblas_status rocsolver_sygvj_hegvj_template(rocblas_handle handle,
                                               : rocblas_operation_none);
             rocblasCall_trmm(handle, rocblas_side_left, uplo, trans, rocblas_diagonal_non_unit, n,
                              neig, &one, 0, B, shiftB, ldb, strideB, A, shiftA, lda, strideA,
-                             batch_count, (T**)work5);
+                             batch_count, workArr);
         }
     }
 

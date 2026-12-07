@@ -51,13 +51,13 @@ rocblas_status rocsolver_gesvdj_batched_impl(rocblas_handle handle,
                                              const rocblas_int ldv,
                                              const rocblas_stride strideV,
                                              rocblas_int* info,
-                                             const rocblas_int batch_count)
+                                             const rocblas_int batch_count_arg)
 try
 {
     ROCSOLVER_ENTER_TOP("gesvdj_batched", "--left_svect", left_svect, "--right_svect", right_svect,
                         "-m", m, "-n", n, "--lda", lda, "--abstol", abstol, "--max_sweeps",
                         max_sweeps, "--strideS", strideS, "--ldu", ldu, "--strideU", strideU,
-                        "--ldv", ldv, "--strideV", strideV, "--batch_count", batch_count);
+                        "--ldv", ldv, "--strideV", strideV, "--batch_count", batch_count_arg);
 
     if(!handle)
         return rocblas_status_invalid_handle;
@@ -65,7 +65,7 @@ try
     // argument checking
     rocblas_status st
         = rocsolver_gesvdj_argCheck(handle, left_svect, right_svect, m, n, A, lda, residual,
-                                    max_sweeps, n_sweeps, S, U, ldu, V, ldv, info, batch_count);
+                                    max_sweeps, n_sweeps, S, U, ldu, V, ldv, info, batch_count_arg);
     if(st != rocblas_status_continue)
         return st;
 
@@ -75,47 +75,49 @@ try
     // batched execution
     rocblas_stride strideA = 0;
 
-    // memory workspace sizes:
-    // size for constants in rocblas calls
-    size_t size_scalars;
-    // size for temporary matrix storage
-    size_t size_VUtmp;
-    // extra requirements for calling SYEVJ/HEEVJ, GEQRF, ORGQR/UNGQR, GELQF, ORGLQ/UNGLQ
-    size_t size_work1_UVtmp, size_work2, size_work3, size_work4, size_work5_ipiv, size_work6_workArr;
+    // split batch
+    rocblas_int const nsweep = ceildiv(batch_count_arg, MAX_BATCH_COUNT);
+    rocblas_int const batch_count_split = (nsweep == 0) ? 0 : ceildiv(batch_count_arg, nsweep);
 
-    rocsolver_gesvdj_getMemorySize<true, T, SS>(
-        left_svect, right_svect, m, n, batch_count, &size_scalars, &size_VUtmp, &size_work1_UVtmp,
-        &size_work2, &size_work3, &size_work4, &size_work5_ipiv, &size_work6_workArr);
+    // memory workspace sizes:
+    rocsolver_workspace_helper work_helper;
+    rocsolver_gesvdj_getMemorySize<true, false, T>(handle, left_svect, right_svect, m, n, A, shiftA,
+                                                   lda, strideA, abstol, residual, max_sweeps,
+                                                   n_sweeps, S, strideS, U, ldu, strideU, V, ldv,
+                                                   strideV, info, batch_count_split, &work_helper);
 
     if(rocblas_is_device_memory_size_query(handle))
-        return rocblas_set_optimal_device_memory_size(
-            handle, size_scalars, size_VUtmp, size_work1_UVtmp, size_work2, size_work3, size_work4,
-            size_work5_ipiv, size_work6_workArr);
+        return rocblas_set_optimal_device_memory_size(handle, work_helper.get_total_size<T>());
 
     // memory workspace allocation
-    void *scalars, *VUtmp, *work1_UVtmp, *work2, *work3, *work4, *work5_ipiv, *work6_workArr;
-    rocblas_device_malloc mem(handle, size_scalars, size_VUtmp, size_work1_UVtmp, size_work2,
-                              size_work3, size_work4, size_work5_ipiv, size_work6_workArr);
+    rocblas_device_malloc mem(handle, work_helper.get_total_size<T>());
 
     if(!mem)
         return rocblas_status_memory_error;
 
-    scalars = mem[0];
-    VUtmp = mem[1];
-    work1_UVtmp = mem[2];
-    work2 = mem[3];
-    work3 = mem[4];
-    work4 = mem[5];
-    work5_ipiv = mem[6];
-    work6_workArr = mem[7];
-    if(size_scalars > 0)
-        init_scalars(handle, (T*)scalars);
+    ROCBLAS_CHECK(work_helper.assign_buffer<T>(handle, mem[0]));
 
-    // execution
-    return rocsolver_gesvdj_template<true, false, T>(
-        handle, left_svect, right_svect, m, n, A, shiftA, lda, strideA, abstol, residual,
-        max_sweeps, n_sweeps, S, strideS, U, ldu, strideU, V, ldv, strideV, info, batch_count,
-        (T*)scalars, (T*)VUtmp, work1_UVtmp, work2, work3, work4, work5_ipiv, work6_workArr);
+    for(rocblas_int isweep = 0; isweep < nsweep; isweep++)
+    {
+        rocblas_int const bid = isweep * batch_count_split;
+        rocblas_int const batch_count = std::min(batch_count_arg - bid, batch_count_split);
+
+        auto const A_sweep = (A == nullptr) ? nullptr : A + bid;
+        auto const residual_sweep = (residual == nullptr) ? nullptr : residual + bid;
+        auto const n_sweeps_sweep = (n_sweeps == nullptr) ? nullptr : n_sweeps + bid;
+        auto const S_sweep = (S == nullptr) ? nullptr : S + bid * strideS;
+        auto const U_sweep = (U == nullptr) ? nullptr : U + bid * strideU;
+        auto const V_sweep = (V == nullptr) ? nullptr : V + bid * strideV;
+        auto const info_sweep = (info == nullptr) ? nullptr : info + bid;
+
+        // execution
+        ROCBLAS_CHECK(rocsolver_gesvdj_template<true, false, T>(
+            handle, left_svect, right_svect, m, n, A_sweep, shiftA, lda, strideA, abstol,
+            residual_sweep, max_sweeps, n_sweeps_sweep, S_sweep, strideS, U_sweep, ldu, strideU,
+            V_sweep, ldv, strideV, info_sweep, batch_count, &work_helper));
+    }
+
+    return rocblas_status_success;
 }
 catch(...)
 {

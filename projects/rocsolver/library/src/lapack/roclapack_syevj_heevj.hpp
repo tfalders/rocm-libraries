@@ -39,6 +39,7 @@
 #include "lib_device_helpers.hpp"
 #include "rocblas.hpp"
 #include "rocsolver/rocsolver.h"
+#include "rocsolver_workspace_helper.hpp"
 
 ROCSOLVER_BEGIN_NAMESPACE
 
@@ -2143,67 +2144,71 @@ ROCSOLVER_KERNEL void syevj_finalize(const rocblas_esort esort,
 /***************************************************************************/
 
 /** Helper to calculate workspace sizes **/
-template <bool BATCHED, typename T, typename S>
-void rocsolver_syevj_heevj_getMemorySize(const rocblas_evect evect,
+template <bool BATCHED, bool STRIDED, typename T, typename S, typename U>
+void rocsolver_syevj_heevj_getMemorySize(rocblas_handle handle,
+                                         const rocblas_esort esort,
+                                         const rocblas_evect evect,
                                          const rocblas_fill uplo,
                                          const rocblas_int n,
+                                         U A,
+                                         const rocblas_int shiftA,
+                                         const rocblas_int lda,
+                                         const rocblas_stride strideA,
+                                         const S abstol,
+                                         S* residual,
+                                         const rocblas_int max_sweeps,
+                                         rocblas_int* n_sweeps,
+                                         S* W,
+                                         const rocblas_stride strideW,
+                                         rocblas_int* info,
                                          const rocblas_int batch_count,
-                                         size_t* size_Acpy,
-                                         size_t* size_J,
-                                         size_t* size_norms,
-                                         size_t* size_top,
-                                         size_t* size_bottom,
-                                         size_t* size_completed)
+                                         rocsolver_workspace_helper* work_helper)
 {
-    // if quick return, set workspace to zero
+    // quick return
     if(n <= 1 || batch_count == 0)
-    {
-        *size_Acpy = 0;
-        *size_J = 0;
-        *size_norms = 0;
-        *size_top = 0;
-        *size_bottom = 0;
-        *size_completed = 0;
         return;
-    }
 
     // size of temporary workspace for copying A
-    *size_Acpy = sizeof(T) * n * n * batch_count;
+    size_t size_Acpy = sizeof(T) * n * n * batch_count;
 
-    if(n <= SYEVJ_BLOCKED_SWITCH)
+    // workspaces used only by the blocked algorithm
+    size_t size_J = 0;
+    size_t size_norms = 0;
+    size_t size_top = 0;
+    size_t size_bottom = 0;
+    size_t size_completed = 0;
+
+    if(n > SYEVJ_BLOCKED_SWITCH)
     {
-        *size_J = 0;
-        *size_norms = 0;
-        *size_top = 0;
-        *size_bottom = 0;
-        *size_completed = 0;
-        return;
+        rocblas_int const nb_max = BS2;
+        auto const blocks = ceil(n, nb_max);
+        auto const half_blocks = ceil(blocks, 2);
+
+        // size of temporary workspace to store the block rotation matrices
+        if(half_blocks == 1 && evect == rocblas_evect_none)
+            size_J = sizeof(T) * blocks * nb_max * nb_max * batch_count;
+        else
+            size_J = sizeof(T) * half_blocks * 4 * nb_max * nb_max * batch_count;
+
+        // size of temporary workspace to store the full matrix norm
+        size_norms = sizeof(S) * batch_count;
+
+        // size of arrays for temporary top/bottom pairs
+        size_top = sizeof(rocblas_int) * half_blocks * batch_count;
+        size_bottom = sizeof(rocblas_int) * half_blocks * batch_count;
+
+        // size of temporary workspace to indicate problem completion
+        size_completed = sizeof(rocblas_int) * (batch_count + 1);
     }
 
-    rocblas_int const nb_max = BS2;
-    auto const half_n = ceil(n, 2);
-    auto const blocks = ceil(n, nb_max);
-    auto const half_blocks = ceil(blocks, 2);
-
-    // size of temporary workspace to store the block rotation matrices
-    if(half_blocks == 1 && evect == rocblas_evect_none)
-    {
-        *size_J = sizeof(T) * blocks * nb_max * nb_max * batch_count;
-    }
-    else
-    {
-        *size_J = sizeof(T) * half_blocks * 4 * nb_max * nb_max * batch_count;
-    }
-
-    // size of temporary workspace to store the full matrix norm
-    *size_norms = sizeof(S) * batch_count;
-
-    // size of arrays for temporary top/bottom pairs
-    *size_top = sizeof(rocblas_int) * half_blocks * batch_count;
-    *size_bottom = sizeof(rocblas_int) * half_blocks * batch_count;
-
-    // size of temporary workspace to indicate problem completion
-    *size_completed = sizeof(rocblas_int) * (batch_count + 1);
+    // all names are registered on both paths (size 0 when unused) so that the template can
+    // look them up unconditionally
+    work_helper->assign_sizes({{"Acpy", size_Acpy},
+                               {"J", size_J},
+                               {"norms", size_norms},
+                               {"top", size_top},
+                               {"bottom", size_bottom},
+                               {"completed", size_completed}});
 }
 
 /** Argument checking **/
@@ -2265,12 +2270,7 @@ rocblas_status rocsolver_syevj_heevj_template(rocblas_handle handle,
                                               const rocblas_stride strideW,
                                               rocblas_int* info,
                                               const rocblas_int batch_count,
-                                              T* Acpy,
-                                              T* J,
-                                              S* norms,
-                                              rocblas_int* top,
-                                              rocblas_int* bottom,
-                                              rocblas_int* completed)
+                                              rocsolver_workspace_helper* work_helper)
 {
     ROCSOLVER_ENTER("syevj_heevj", "esort:", esort, "evect:", evect, "uplo:", uplo, "n:", n,
                     "shiftA:", shiftA, "lda:", lda, "abstol:", abstol, "max_sweeps:", max_sweeps,
@@ -2303,6 +2303,14 @@ rocblas_status rocsolver_syevj_heevj_template(rocblas_handle handle,
 
         return rocblas_status_success;
     }
+
+    // prepare workspace
+    T* Acpy = work_helper->at<T>("Acpy");
+    T* J = work_helper->at<T>("J");
+    S* norms = work_helper->at<S>("norms");
+    rocblas_int* top = work_helper->at<rocblas_int>("top");
+    rocblas_int* bottom = work_helper->at<rocblas_int>("bottom");
+    rocblas_int* completed = work_helper->at<rocblas_int>("completed");
 
     // absolute tolerance for evaluating when the algorithm has converged
     S eps = get_epsilon<S>();
