@@ -1,5 +1,5 @@
 /* **************************************************************************
- * Copyright (C) 2021-2024 Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (C) 2021-2026 Advanced Micro Devices, Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -36,7 +36,9 @@ using namespace std;
 
 typedef std::tuple<vector<int>, vector<printable_char>> syevdx_heevdx_tuple;
 
-// each size_range vector is a {n, lda, ldz, vl, vu, il, iu}
+// each size_range vector is a {n, lda, ldz, vl, vu, il, iu[, singular]}
+// if singular = 1 (optional; default 0), the test matrix has prescribed eigenvalues evenly
+// spread in [-1, 1], with a degenerate pair at positions iu and iu + 1 (1-based)
 
 // each op_range vector is a {evect, erange, uplo}
 
@@ -69,6 +71,11 @@ const vector<vector<int>> large_size_range = {{192, 192, 192, 5, 15, 100, 170},
                                               {256, 270, 256, -10, 10, 1, 256},
                                               {300, 300, 330, -15, -5, 200, 300}};
 
+// for daily_lapack tests with degenerate eigenvalues (singular = 1)
+const vector<vector<int>> degenerate_size_range = {{5000, 5000, 5000, 0, 0, 1, 1000, 1}};
+
+const vector<vector<printable_char>> degenerate_op_range = {{'N', 'I', 'L'}};
+
 template <typename T>
 Arguments syevdx_heevdx_setup_arguments(syevdx_heevdx_tuple tup, bool inplace)
 {
@@ -87,6 +94,7 @@ Arguments syevdx_heevdx_setup_arguments(syevdx_heevdx_tuple tup, bool inplace)
     arg.set<double>("vu", size[4]);
     arg.set<rocblas_int>("il", size[5]);
     arg.set<rocblas_int>("iu", size[6]);
+    arg.singular = (size.size() > 7) ? size[7] : 0;
 
     arg.set<char>("evect", op[0]);
     arg.set<char>("erange", op[1]);
@@ -255,11 +263,19 @@ INSTANTIATE_TEST_SUITE_P(daily_lapack,
 
 INSTANTIATE_TEST_SUITE_P(checkin_lapack, SYEVDX, Combine(ValuesIn(size_range), ValuesIn(op_range)));
 
+INSTANTIATE_TEST_SUITE_P(daily_lapack_degenerate,
+                         SYEVDX,
+                         Combine(ValuesIn(degenerate_size_range), ValuesIn(degenerate_op_range)));
+
 INSTANTIATE_TEST_SUITE_P(daily_lapack,
                          HEEVDX,
                          Combine(ValuesIn(large_size_range), ValuesIn(op_range)));
 
 INSTANTIATE_TEST_SUITE_P(checkin_lapack, HEEVDX, Combine(ValuesIn(size_range), ValuesIn(op_range)));
+
+INSTANTIATE_TEST_SUITE_P(daily_lapack_degenerate,
+                         HEEVDX,
+                         Combine(ValuesIn(degenerate_size_range), ValuesIn(degenerate_op_range)));
 
 INSTANTIATE_TEST_SUITE_P(daily_lapack,
                          SYEVDX_INPLACE,
