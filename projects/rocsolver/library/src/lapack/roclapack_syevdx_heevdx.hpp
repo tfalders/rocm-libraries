@@ -133,6 +133,7 @@ void rocsolver_syevdx_heevdx_getMemorySize(const rocblas_evect evect,
     size_t a1 = 0, a2 = 0, a3 = 0, a4 = 0;
     size_t b1 = 0, b2 = 0, b3 = 0, b4 = 0;
     size_t c1 = 0, c2 = 0, c3 = 0;
+    size_t d1 = 0;
 
     // requirements for tridiagonalization (sytrd/hetrd)
     rocsolver_sytrd_hetrd_getMemorySize<BATCHED, T>(n, batch_count, size_scalars, &a1, &b1, &c1,
@@ -172,8 +173,10 @@ void rocsolver_syevdx_heevdx_getMemorySize(const rocblas_evect evect,
     {
         // extra requirements for computing eigenvalues and vectors (stedcx)
         rocsolver_stedcx_getMemorySize<BATCHED, T, S>(evect, n, batch_count, size_tmpT, &b3, &c3,
-                                                      size_work4, size_work5, size_work6_ifail,
-                                                      &unused);
+                                                      size_work4, size_work5, size_work6_ifail, &d1);
+
+        // stedc may need workArr to hold arrays of pointers for batched gemm calls
+        *size_nsplit_workArr = std::max(*size_nsplit_workArr, d1);
     }
 
     // get max values
@@ -321,10 +324,10 @@ rocblas_status rocsolver_syevdx_heevdx_template(rocblas_handle handle,
         bool with_vectors = (evect == rocblas_evect_original);
         rocblas_evect evect2 = with_vectors ? rocblas_evect_tridiagonal : rocblas_evect_none;
 
-        rocsolver_stedcx_template<BATCHED, STRIDED, T>(
+        ROCBLAS_CHECK(rocsolver_stedcx_template<BATCHED, STRIDED, T>(
             handle, evect2, erange, n, vl, vu, il, iu, D, stride, E, stride, nev, W, strideW, Z,
             shiftZ, ldz, strideZ, info, batch_count, tmpT, (S*)work2, (S*)work3, (S*)work4,
-            (S*)work5, work6_ifail, (S**)nsplit_workArr);
+            (S*)work5, work6_ifail, (S**)nsplit_workArr));
 
         // final update to get vectors of the original matrix
         if(with_vectors)
