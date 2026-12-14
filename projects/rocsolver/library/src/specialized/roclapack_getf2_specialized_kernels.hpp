@@ -22,10 +22,14 @@ ROCSOLVER_BEGIN_NAMESPACE
 *************************************************************/
 
 /** getf2_small_kernel takes care of of matrices with m < n
-    m <= GETF2_MAX_THDS and n <= GETF2_MAX_COLS **/
+    m <= GETF2_MAX_THDS and n <= GETF2_MAX_COLS.
+    DIM is a compile-time size bucket with n <= DIM; it determines the size of
+    the per-thread register array. Shared memory must hold max(m, DIM) elements
+    per group. **/
 template <int DIM, typename T, typename I, typename INFO, typename U>
 ROCSOLVER_KERNEL void __launch_bounds__(GETF2_SSKER_MAX_M)
     getf2_small_kernel(const I m,
+                       const I n,
                        U AA,
                        const rocblas_stride shiftA,
                        const I lda,
@@ -72,14 +76,20 @@ ROCSOLVER_KERNEL void __launch_bounds__(GETF2_SSKER_MAX_M)
     // constant. Rather than fully unrolling the main loop to achieve that, rA is
     // rotated left by one position in every iteration, so that at iteration k,
     // rA[j] holds column (k + j) % DIM and the current column is always rA[0].
+    // Positions holding columns >= n are padding and are never updated or stored.
     // If rA is too large to fit in registers (more than 128 VGPRs), it is placed
     // in scratch memory regardless, so the cheaper absolute indexing is used.
     constexpr bool rotate = DIM * sizeof(T) <= 512;
-    const I kmax = std::min(m, I(DIM));
+    const I kmax = std::min(m, n);
 
     // read corresponding row from global memory into local array
     for(I j = 0; j < DIM; ++j)
-        rA[j] = A[myrow + j * lda];
+    {
+        if(j < n)
+            rA[j] = A[myrow + j * lda];
+        else
+            rA[j] = T(0);
+    }
 
     // for each pivot (main loop)
     for(I k = 0; k < kmax; ++k)
@@ -126,7 +136,7 @@ ROCSOLVER_KERNEL void __launch_bounds__(GETF2_SSKER_MAX_M)
             }
             else
             {
-                for(I j = k + 1; j < DIM; ++j)
+                for(I j = k + 1; j < n; ++j)
                     common[j] = rA[j];
             }
         }
@@ -144,11 +154,11 @@ ROCSOLVER_KERNEL void __launch_bounds__(GETF2_SSKER_MAX_M)
         {
             // The update and the rotation are fused: the updated column k + j is
             // written to rA[j - 1], and column k is moved to rA[DIM - 1].
-            // Positions j >= DIM - k hold already-factored columns, so they are only
-            // rotated. The update is computed unconditionally and only the assignment
+            // Positions j >= n - k hold already-factored columns (or padding), so
+            // they are only rotated. The update is computed unconditionally and only the assignment
             // is predicated, so the compiler emits selects rather than branches.
             const bool active = myrow > k;
-            const I nrem = I(DIM) - k;
+            const I nrem = n - k;
             T l = rA[0];
             if(active)
                 l *= pivot_value;
@@ -167,7 +177,7 @@ ROCSOLVER_KERNEL void __launch_bounds__(GETF2_SSKER_MAX_M)
             if(myrow > k)
             {
                 rA[k] *= pivot_value;
-                for(I j = k + 1; j < DIM; ++j)
+                for(I j = k + 1; j < n; ++j)
                     rA[j] -= rA[k] * common[j];
             }
         }
@@ -175,7 +185,7 @@ ROCSOLVER_KERNEL void __launch_bounds__(GETF2_SSKER_MAX_M)
     }
 
     // write results to global memory
-    if(myrow < DIM)
+    if(myrow < n)
         ipiv[myrow] = mypiv + offset;
     if(myrow == 0 && *info == 0 && myinfo > 0)
         *info = myinfo + offset;
@@ -189,14 +199,18 @@ ROCSOLVER_KERNEL void __launch_bounds__(GETF2_SSKER_MAX_M)
             if(col >= DIM)
                 col -= DIM;
         }
-        A[myrow + col * lda] = rA[j];
+        if(col < n)
+            A[myrow + col * lda] = rA[j];
     }
 }
 
-/** getf2_npvt_small_kernel (non pivoting version) **/
+/** getf2_npvt_small_kernel (non pivoting version)
+    DIM is a compile-time size bucket with n <= DIM. Shared memory must hold
+    DIM + 1 elements per group. **/
 template <int DIM, typename T, typename I, typename INFO, typename U>
 ROCSOLVER_KERNEL void __launch_bounds__(GETF2_SSKER_MAX_M)
     getf2_npvt_small_kernel(const I m,
+                            const I n,
                             U AA,
                             const rocblas_stride shiftA,
                             const I lda,
@@ -232,11 +246,16 @@ ROCSOLVER_KERNEL void __launch_bounds__(GETF2_SSKER_MAX_M)
     // rA is rotated left by one position in every iteration of the main loop so
     // that every index into it is a compile-time constant; see getf2_small_kernel.
     constexpr bool rotate = DIM * sizeof(T) <= 512;
-    const I kmax = std::min(m, I(DIM));
+    const I kmax = std::min(m, n);
 
     // read corresponding row from global memory into local array
     for(I j = 0; j < DIM; ++j)
-        rA[j] = A[myrow + j * lda];
+    {
+        if(j < n)
+            rA[j] = A[myrow + j * lda];
+        else
+            rA[j] = T(0);
+    }
 
     // for each pivot (main loop)
     for(I k = 0; k < kmax; ++k)
@@ -254,7 +273,7 @@ ROCSOLVER_KERNEL void __launch_bounds__(GETF2_SSKER_MAX_M)
             else
             {
                 val[ty] = rA[k];
-                for(I j = k + 1; j < DIM; ++j)
+                for(I j = k + 1; j < n; ++j)
                     common[j] = rA[j];
             }
 
@@ -272,7 +291,7 @@ ROCSOLVER_KERNEL void __launch_bounds__(GETF2_SSKER_MAX_M)
         {
             // fused update and rotation; see getf2_small_kernel
             const bool active = myrow > k;
-            const I nrem = I(DIM) - k;
+            const I nrem = n - k;
             T l = rA[0];
             if(active)
                 l *= val[ty];
@@ -291,7 +310,7 @@ ROCSOLVER_KERNEL void __launch_bounds__(GETF2_SSKER_MAX_M)
             if(myrow > k)
             {
                 rA[k] *= val[ty];
-                for(I j = k + 1; j < DIM; ++j)
+                for(I j = k + 1; j < n; ++j)
                     rA[j] -= rA[k] * common[j];
             }
         }
@@ -311,7 +330,8 @@ ROCSOLVER_KERNEL void __launch_bounds__(GETF2_SSKER_MAX_M)
             if(col >= DIM)
                 col -= DIM;
         }
-        A[myrow + col * lda] = rA[j];
+        if(col < n)
+            A[myrow + col * lda] = rA[j];
     }
 }
 
@@ -661,23 +681,43 @@ rocblas_status getf2_run_small(rocblas_handle handle,
 {
 #define RUN_LUFACT_SMALL(DIM)                                                                      \
     if(pivot)                                                                                      \
-        ROCSOLVER_LAUNCH_KERNEL((getf2_small_kernel<DIM, T>), grid, block, lmemsize, stream, m, A, \
-                                shiftA, lda, strideA, ipiv, shiftP, strideP, info, batch_count,    \
+        ROCSOLVER_LAUNCH_KERNEL((getf2_small_kernel<DIM, T>), grid, block, lmemsize, stream, m, n, \
+                                A, shiftA, lda, strideA, ipiv, shiftP, strideP, info, batch_count, \
                                 offset, permut_idx, stride);                                       \
     else                                                                                           \
         ROCSOLVER_LAUNCH_KERNEL((getf2_npvt_small_kernel<DIM, T>), grid, block, lmemsize, stream,  \
-                                m, A, shiftA, lda, strideA, info, batch_count, offset)
+                                m, n, A, shiftA, lda, strideA, info, batch_count, offset)
 
     // determine sizes
     I opval[] = {GETF2_OPTIM_NGRP};
     I ngrp = (batch_count < 2 || m > 32) ? 1 : opval[m - 1];
     I blocks = ceildiv(batch_count, ngrp);
     I nthds = m;
+
+    // The kernels are instantiated for a few size buckets DIM >= n, rather than
+    // for every n, to limit compile time and library size. DIM sets the size of
+    // the per-thread register array (and the shared memory each group needs);
+    // within a bucket, the cost of the trailing update scales with DIM rather
+    // than n.
+    I dim;
+    if(n <= 8)
+        dim = 8;
+    else if(n <= 16)
+        dim = 16;
+    else if(n <= 24)
+        dim = 24;
+    else if(n <= 32)
+        dim = 32;
+    else if(n <= 48)
+        dim = 48;
+    else
+        dim = 64;
+
     I msize;
     if(pivot)
-        msize = std::max(m, n);
+        msize = std::max(m, dim);
     else
-        msize = n + 1;
+        msize = dim + 1;
 
     // prepare kernel launch
     // batch blocks go on grid.x (limit 2^31), not grid.y: grid.y is capped at
@@ -688,74 +728,14 @@ rocblas_status getf2_run_small(rocblas_handle handle,
     hipStream_t stream;
     rocblas_get_stream(handle, &stream);
 
-    // instantiate cases to make number of columns n known at compile time
-    // this should allow loop unrolling.
     // kernel launch
-    switch(n)
+    switch(dim)
     {
-    case 1: RUN_LUFACT_SMALL(1); break;
-    case 2: RUN_LUFACT_SMALL(2); break;
-    case 3: RUN_LUFACT_SMALL(3); break;
-    case 4: RUN_LUFACT_SMALL(4); break;
-    case 5: RUN_LUFACT_SMALL(5); break;
-    case 6: RUN_LUFACT_SMALL(6); break;
-    case 7: RUN_LUFACT_SMALL(7); break;
     case 8: RUN_LUFACT_SMALL(8); break;
-    case 9: RUN_LUFACT_SMALL(9); break;
-    case 10: RUN_LUFACT_SMALL(10); break;
-    case 11: RUN_LUFACT_SMALL(11); break;
-    case 12: RUN_LUFACT_SMALL(12); break;
-    case 13: RUN_LUFACT_SMALL(13); break;
-    case 14: RUN_LUFACT_SMALL(14); break;
-    case 15: RUN_LUFACT_SMALL(15); break;
     case 16: RUN_LUFACT_SMALL(16); break;
-    case 17: RUN_LUFACT_SMALL(17); break;
-    case 18: RUN_LUFACT_SMALL(18); break;
-    case 19: RUN_LUFACT_SMALL(19); break;
-    case 20: RUN_LUFACT_SMALL(20); break;
-    case 21: RUN_LUFACT_SMALL(21); break;
-    case 22: RUN_LUFACT_SMALL(22); break;
-    case 23: RUN_LUFACT_SMALL(23); break;
     case 24: RUN_LUFACT_SMALL(24); break;
-    case 25: RUN_LUFACT_SMALL(25); break;
-    case 26: RUN_LUFACT_SMALL(26); break;
-    case 27: RUN_LUFACT_SMALL(27); break;
-    case 28: RUN_LUFACT_SMALL(28); break;
-    case 29: RUN_LUFACT_SMALL(29); break;
-    case 30: RUN_LUFACT_SMALL(30); break;
-    case 31: RUN_LUFACT_SMALL(31); break;
     case 32: RUN_LUFACT_SMALL(32); break;
-    case 33: RUN_LUFACT_SMALL(33); break;
-    case 34: RUN_LUFACT_SMALL(34); break;
-    case 35: RUN_LUFACT_SMALL(35); break;
-    case 36: RUN_LUFACT_SMALL(36); break;
-    case 37: RUN_LUFACT_SMALL(37); break;
-    case 38: RUN_LUFACT_SMALL(38); break;
-    case 39: RUN_LUFACT_SMALL(39); break;
-    case 40: RUN_LUFACT_SMALL(40); break;
-    case 41: RUN_LUFACT_SMALL(41); break;
-    case 42: RUN_LUFACT_SMALL(42); break;
-    case 43: RUN_LUFACT_SMALL(43); break;
-    case 44: RUN_LUFACT_SMALL(44); break;
-    case 45: RUN_LUFACT_SMALL(45); break;
-    case 46: RUN_LUFACT_SMALL(46); break;
-    case 47: RUN_LUFACT_SMALL(47); break;
     case 48: RUN_LUFACT_SMALL(48); break;
-    case 49: RUN_LUFACT_SMALL(49); break;
-    case 50: RUN_LUFACT_SMALL(50); break;
-    case 51: RUN_LUFACT_SMALL(51); break;
-    case 52: RUN_LUFACT_SMALL(52); break;
-    case 53: RUN_LUFACT_SMALL(53); break;
-    case 54: RUN_LUFACT_SMALL(54); break;
-    case 55: RUN_LUFACT_SMALL(55); break;
-    case 56: RUN_LUFACT_SMALL(56); break;
-    case 57: RUN_LUFACT_SMALL(57); break;
-    case 58: RUN_LUFACT_SMALL(58); break;
-    case 59: RUN_LUFACT_SMALL(59); break;
-    case 60: RUN_LUFACT_SMALL(60); break;
-    case 61: RUN_LUFACT_SMALL(61); break;
-    case 62: RUN_LUFACT_SMALL(62); break;
-    case 63: RUN_LUFACT_SMALL(63); break;
     case 64: RUN_LUFACT_SMALL(64); break;
     default: ROCSOLVER_UNREACHABLE();
     }
