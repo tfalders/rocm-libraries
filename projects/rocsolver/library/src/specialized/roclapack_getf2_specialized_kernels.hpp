@@ -68,17 +68,27 @@ ROCSOLVER_KERNEL void __launch_bounds__(GETF2_SSKER_MAX_M)
     INFO myinfo = 0; // to build info
     T rA[DIM]; // to store this-row values
 
+    // rA can only live in registers if every index into it is a compile-time
+    // constant. Rather than fully unrolling the main loop to achieve that, rA is
+    // rotated left by one position in every iteration, so that at iteration k,
+    // rA[j] holds column (k + j) % DIM and the current column is always rA[0].
+    // If rA is too large to fit in registers (more than 128 VGPRs), it is placed
+    // in scratch memory regardless, so the cheaper absolute indexing is used.
+    constexpr bool rotate = DIM * sizeof(T) <= 512;
+    const I kmax = std::min(m, I(DIM));
+
     // read corresponding row from global memory into local array
-#pragma unroll DIM
     for(I j = 0; j < DIM; ++j)
         rA[j] = A[myrow + j * lda];
 
-        // for each pivot (main loop)
-#pragma unroll DIM
-    for(I k = 0; k < std::min(m, I(DIM)); ++k)
+    // for each pivot (main loop)
+    for(I k = 0; k < kmax; ++k)
     {
         // share current column
-        common[myrow] = rA[k];
+        if constexpr(rotate)
+            common[myrow] = rA[0];
+        else
+            common[myrow] = rA[k];
         __syncthreads();
 
         // search pivot index
@@ -108,8 +118,17 @@ ROCSOLVER_KERNEL void __launch_bounds__(GETF2_SSKER_MAX_M)
         {
             myrow = k;
             // share pivot row
-            for(I j = k + 1; j < DIM; ++j)
-                common[j] = rA[j];
+            if constexpr(rotate)
+            {
+                // common[j] <- column k + j
+                for(I j = 1; j < DIM; ++j)
+                    common[j] = rA[j];
+            }
+            else
+            {
+                for(I j = k + 1; j < DIM; ++j)
+                    common[j] = rA[j];
+            }
         }
         else if(myrow == k)
         {
@@ -121,11 +140,36 @@ ROCSOLVER_KERNEL void __launch_bounds__(GETF2_SSKER_MAX_M)
         __syncthreads();
 
         // scale current column and update trailing matrix
-        if(myrow > k)
+        if constexpr(rotate)
         {
-            rA[k] *= pivot_value;
-            for(I j = k + 1; j < DIM; ++j)
-                rA[j] -= rA[k] * common[j];
+            // The update and the rotation are fused: the updated column k + j is
+            // written to rA[j - 1], and column k is moved to rA[DIM - 1].
+            // Positions j >= DIM - k hold already-factored columns, so they are only
+            // rotated. The update is computed unconditionally and only the assignment
+            // is predicated, so the compiler emits selects rather than branches.
+            const bool active = myrow > k;
+            const I nrem = I(DIM) - k;
+            T l = rA[0];
+            if(active)
+                l *= pivot_value;
+            for(I j = 1; j < DIM; ++j)
+            {
+                T t = rA[j];
+                const T u = t - l * common[j];
+                if(active && j < nrem)
+                    t = u;
+                rA[j - 1] = t;
+            }
+            rA[DIM - 1] = l;
+        }
+        else
+        {
+            if(myrow > k)
+            {
+                rA[k] *= pivot_value;
+                for(I j = k + 1; j < DIM; ++j)
+                    rA[j] -= rA[k] * common[j];
+            }
         }
         __syncthreads();
     }
@@ -135,9 +179,18 @@ ROCSOLVER_KERNEL void __launch_bounds__(GETF2_SSKER_MAX_M)
         ipiv[myrow] = mypiv + offset;
     if(myrow == 0 && *info == 0 && myinfo > 0)
         *info = myinfo + offset;
-#pragma unroll DIM
     for(I j = 0; j < DIM; ++j)
-        A[myrow + j * lda] = rA[j];
+    {
+        // after kmax rotations, rA[j] holds column (j + kmax) % DIM
+        I col = j;
+        if constexpr(rotate)
+        {
+            col += kmax;
+            if(col >= DIM)
+                col -= DIM;
+        }
+        A[myrow + col * lda] = rA[j];
+    }
 }
 
 /** getf2_npvt_small_kernel (non pivoting version) **/
