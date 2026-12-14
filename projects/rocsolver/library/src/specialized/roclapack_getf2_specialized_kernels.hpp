@@ -229,21 +229,34 @@ ROCSOLVER_KERNEL void __launch_bounds__(GETF2_SSKER_MAX_M)
     INFO myinfo = 0; // to build info
     T rA[DIM]; // to store this-row values
 
+    // rA is rotated left by one position in every iteration of the main loop so
+    // that every index into it is a compile-time constant; see getf2_small_kernel.
+    constexpr bool rotate = DIM * sizeof(T) <= 512;
+    const I kmax = std::min(m, I(DIM));
+
     // read corresponding row from global memory into local array
-#pragma unroll DIM
     for(I j = 0; j < DIM; ++j)
         rA[j] = A[myrow + j * lda];
 
-        // for each pivot (main loop)
-#pragma unroll DIM
-    for(I k = 0; k < std::min(m, I(DIM)); ++k)
+    // for each pivot (main loop)
+    for(I k = 0; k < kmax; ++k)
     {
         // share pivot row
         if(myrow == k)
         {
-            val[ty] = rA[k];
-            for(I j = k + 1; j < DIM; ++j)
-                common[j] = rA[j];
+            if constexpr(rotate)
+            {
+                // common[j] <- column k + j
+                val[ty] = rA[0];
+                for(I j = 1; j < DIM; ++j)
+                    common[j] = rA[j];
+            }
+            else
+            {
+                val[ty] = rA[k];
+                for(I j = k + 1; j < DIM; ++j)
+                    common[j] = rA[j];
+            }
 
             if(val[ty] != T(0))
                 val[ty] = S(1) / val[ty];
@@ -255,11 +268,32 @@ ROCSOLVER_KERNEL void __launch_bounds__(GETF2_SSKER_MAX_M)
             myinfo = k + 1;
 
         // scale current column and update trailing matrix
-        if(myrow > k)
+        if constexpr(rotate)
         {
-            rA[k] *= val[ty];
-            for(I j = k + 1; j < DIM; ++j)
-                rA[j] -= rA[k] * common[j];
+            // fused update and rotation; see getf2_small_kernel
+            const bool active = myrow > k;
+            const I nrem = I(DIM) - k;
+            T l = rA[0];
+            if(active)
+                l *= val[ty];
+            for(I j = 1; j < DIM; ++j)
+            {
+                T t = rA[j];
+                const T u = t - l * common[j];
+                if(active && j < nrem)
+                    t = u;
+                rA[j - 1] = t;
+            }
+            rA[DIM - 1] = l;
+        }
+        else
+        {
+            if(myrow > k)
+            {
+                rA[k] *= val[ty];
+                for(I j = k + 1; j < DIM; ++j)
+                    rA[j] -= rA[k] * common[j];
+            }
         }
         __syncthreads();
     }
@@ -267,9 +301,18 @@ ROCSOLVER_KERNEL void __launch_bounds__(GETF2_SSKER_MAX_M)
     // write results to global memory
     if(myrow == 0 && *info == 0 && myinfo > 0)
         *info = myinfo + offset;
-#pragma unroll DIM
     for(I j = 0; j < DIM; ++j)
-        A[myrow + j * lda] = rA[j];
+    {
+        // after kmax rotations, rA[j] holds column (j + kmax) % DIM
+        I col = j;
+        if constexpr(rotate)
+        {
+            col += kmax;
+            if(col >= DIM)
+                col -= DIM;
+        }
+        A[myrow + col * lda] = rA[j];
+    }
 }
 
 /** getf2_panel_kernel takes care of small matrices with m >= n **/
